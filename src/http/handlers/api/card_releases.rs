@@ -1,7 +1,7 @@
 use laravel::http::NoContent;
 use laravel::prelude::*;
 
-use super::game_events::{live, run_second};
+use super::game_events::run_second;
 use super::games::{can_timekeep, event_game};
 use crate::events::GameUpdated;
 use crate::models::{GameEvent, User};
@@ -13,11 +13,8 @@ pub async fn store(
 ) -> laravel::Result<NoContent> {
     laravel::abort_unless(can_timekeep(Some(&user), event, game).await?, 403)?;
 
-    let card = live(event, game, game_event).await?;
-    laravel::abort_unless(
-        card.is_some_and(|(_, type_id)| GameEvent::CARDS.contains(&type_id)),
-        404,
-    )?;
+    let card = GameEvent::find_live(event, game, game_event).await?;
+    laravel::abort_unless(card.is_some_and(|card| GameEvent::CARDS.contains(&card.type_id)), 404)?;
 
     let released = run_second(&event_game(event, game).await?);
 

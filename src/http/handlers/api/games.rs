@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use laravel::auth::Auth;
-use laravel::db;
 use laravel::http::{Created, NoContent};
 use laravel::model::{create, update};
 use laravel::prelude::*;
@@ -11,7 +10,7 @@ use laravel::validation::{Rule, Rules, ValidatesRequest, invalid};
 use serde_json::{Value, json};
 
 use super::{can_manage_events, game_events, route_id};
-use crate::models::{Event, EventTeam, Game, GameEvent, User};
+use crate::models::{Event, EventRoster, EventTeam, Game, GameListing, User};
 use crate::support::clock::Clock;
 use crate::support::{logo, scores, venue};
 
@@ -52,7 +51,7 @@ impl ValidatesRequest for GameDetails {
 }
 
 pub async fn show(auth: Auth<User>, Params((event, game)): Params<(i64, i64)>) -> laravel::Result<Json<Value>> {
-    let record = game_row(Some(event), Some(game))
+    let record = Game::listings(Some(event), Some(game))
         .await?
         .into_iter()
         .next()
@@ -74,20 +73,10 @@ pub async fn show(auth: Auth<User>, Params((event, game)): Params<(i64, i64)>) -
     };
 
     let players = if can_edit {
-        let (team_a, team_b) = (record.team_a_id, record.team_b_id);
+        let mut players = EventRoster::players(event).await?;
+        players.retain(|player| [record.team_a_id, record.team_b_id].contains(&player.team_id));
 
-        db::query!(
-            "SELECT users.id, users.name, event_rosters.team_id, event_rosters.shirt_number FROM event_rosters
-            JOIN users ON users.id = event_rosters.user_id
-            WHERE event_rosters.event_id = {event} AND event_rosters.team_id IN ({team_a}, {team_b})
-                AND event_rosters.deleted_at IS NULL
-            ORDER BY users.name"
-        )
-        .select_as::<(i64, String, i64, Option<i32>)>()
-        .await?
-        .into_iter()
-        .map(|(id, name, team_id, shirt_number)| json!({ "id": id, "name": name, "team_id": team_id, "shirt_number": shirt_number }))
-        .collect()
+        players
     } else {
         vec![]
     };
@@ -98,7 +87,7 @@ pub async fn show(auth: Auth<User>, Params((event, game)): Params<(i64, i64)>) -
             "name": event_record.name,
             "timeouts": event_record.timeouts,
         },
-        "game": record.payload(&HashMap::new(), false),
+        "game": payload(&record, &HashMap::new(), false),
         "targetScore": game_events::outcome(game).await?.target,
         "canEdit": can_edit,
         // The code box: only for a signed-in user while nobody holds the game...
@@ -180,21 +169,22 @@ async fn check_clash(event: i64, game: Option<i64>, input: &GameDetails) -> lara
         input.start_time.checked_sub(window)?,
         input.start_time.checked_add(window)?,
     );
-    let (pitch, game) = (input.pitch, game.unwrap_or(0));
+    let taken = Game::starting_between(from, to).await?.into_iter().find(|other| {
+        other.event_id == event
+            && other.pitch == input.pitch
+            && Some(other.id) != game
+            && from < other.start_time
+            && other.start_time < to
+    });
 
-    let taken = db::query!(
-        "SELECT games.start_time, team_a.name, team_b.name FROM games
-        JOIN teams AS team_a ON team_a.id = games.team_a_id
-        JOIN teams AS team_b ON team_b.id = games.team_b_id
-        WHERE games.event_id = {event} AND games.pitch = {pitch} AND games.id <> {game}
-            AND games.start_time > {from} AND games.start_time < {to}
-        LIMIT 1"
-    )
-    .select_one_as::<(DateTime, String, String)>()
-    .await?;
-
-    if let Some((start, team_a, team_b)) = taken {
-        invalid!(pitch => format!("Pitch {pitch} already has {team_a} v {team_b} at {}.", start.strftime("%H:%M")));
+    if let Some(other) = taken {
+        invalid!(pitch => format!(
+            "Pitch {} already has {} v {} at {}.",
+            other.pitch,
+            other.team_a_name,
+            other.team_b_name,
+            other.start_time.strftime("%H:%M")
+        ));
     }
 
     Ok(())
@@ -233,106 +223,57 @@ pub(super) async fn can_timekeep(user: Option<&User>, event: i64, game: i64) -> 
 
 /// Every game at the event in start order; `with_codes` (admins only) adds each timekeeper code.
 pub(super) async fn for_event(event: i64, with_codes: bool) -> laravel::Result<Vec<Value>> {
-    let games = game_row(Some(event), None).await?;
+    let games = Game::listings(Some(event), None).await?;
     let ids: Vec<i64> = games.iter().map(|game| game.id).collect();
     let mut points = scores::for_games(&ids, None).await?;
 
     Ok(games
         .iter()
-        .map(|game| game.payload(&points.remove(&game.id).unwrap_or_default(), with_codes))
+        .map(|game| payload(game, &points.remove(&game.id).unwrap_or_default(), with_codes))
         .collect())
 }
 
 /// Only called from admin-only endpoints, so it includes the code.
 async fn find(game: i64) -> laravel::Result<Value> {
-    let record = game_row(None, Some(game)).await?.into_iter().next().or_abort(404)?;
+    let record = Game::listings(None, Some(game))
+        .await?
+        .into_iter()
+        .next()
+        .or_abort(404)?;
 
-    Ok(record.payload(&scores::for_game(game, None).await?, true))
+    Ok(payload(&record, &scores::for_game(game, None).await?, true))
 }
 
-#[derive(db::FromRow)]
-pub(super) struct GameRow {
-    id: i64,
-    start_time: DateTime,
-    pitch: i32,
-    started: bool,
-    finished: bool,
-    clock_elapsed: i64,
-    clock_run_ms: i64,
-    clock_started_ms: Option<i64>,
-    timekeeper_code: String,
-    timekeeper_id: Option<i64>,
-    team_a_id: i64,
-    team_a_name: String,
-    club_a_name: Option<String>,
-    club_a_logo: Option<String>,
-    team_a_shorthand: Option<String>,
-    team_b_id: i64,
-    team_b_name: String,
-    club_b_name: Option<String>,
-    club_b_logo: Option<String>,
-    team_b_shorthand: Option<String>,
-    flag_catch_team_id: Option<i64>,
-}
+fn payload(game: &GameListing, points: &HashMap<i64, i64>, with_code: bool) -> Value {
+    let mut payload = json!({
+        "id": game.id,
+        "start_time": game.start_time.strftime("%Y-%m-%dT%H:%M").to_string(),
+        "pitch": game.pitch,
+        "started": game.started,
+        "clock": Clock::of(game.clock_elapsed, game.clock_run_ms, game.clock_started_ms),
+        "finished": game.finished,
+        "team_a_score": points.get(&game.team_a_id).copied().unwrap_or(0),
+        "team_b_score": points.get(&game.team_b_id).copied().unwrap_or(0),
+        "flag_catch_team_id": game.flag_catch_team_id,
+        "team_a": {
+            "id": game.team_a_id,
+            "name": game.team_a_name,
+            "club_name": game.club_a_name,
+            "club_logo": logo::url(game.club_a_logo.as_deref()),
+            "shorthand_name": game.team_a_shorthand,
+        },
+        "team_b": {
+            "id": game.team_b_id,
+            "name": game.team_b_name,
+            "club_name": game.club_b_name,
+            "club_logo": logo::url(game.club_b_logo.as_deref()),
+            "shorthand_name": game.team_b_shorthand,
+        },
+    });
 
-impl GameRow {
-    fn payload(&self, points: &HashMap<i64, i64>, with_code: bool) -> Value {
-        let mut payload = json!({
-            "id": self.id,
-            "start_time": self.start_time.strftime("%Y-%m-%dT%H:%M").to_string(),
-            "pitch": self.pitch,
-            "started": self.started,
-            "clock": Clock::of(self.clock_elapsed, self.clock_run_ms, self.clock_started_ms),
-            "finished": self.finished,
-            "team_a_score": points.get(&self.team_a_id).copied().unwrap_or(0),
-            "team_b_score": points.get(&self.team_b_id).copied().unwrap_or(0),
-            "flag_catch_team_id": self.flag_catch_team_id,
-            "team_a": {
-                "id": self.team_a_id,
-                "name": self.team_a_name,
-                "club_name": self.club_a_name,
-                "club_logo": logo::url(self.club_a_logo.as_deref()),
-                "shorthand_name": self.team_a_shorthand,
-            },
-            "team_b": {
-                "id": self.team_b_id,
-                "name": self.team_b_name,
-                "club_name": self.club_b_name,
-                "club_logo": logo::url(self.club_b_logo.as_deref()),
-                "shorthand_name": self.team_b_shorthand,
-            },
-        });
-
-        if with_code {
-            payload["timekeeper_code"] = json!(self.timekeeper_code);
-        }
-
-        payload
+    if with_code {
+        payload["timekeeper_code"] = json!(game.timekeeper_code);
     }
-}
 
-/// Games with their teams and clubs, narrowed to an event, a game, or both.
-async fn game_row(event: Option<i64>, game: Option<i64>) -> laravel::Result<Vec<GameRow>> {
-    let flag_catch = GameEvent::FLAG_CATCH;
-
-    db::query!(
-        "SELECT games.id, games.start_time, games.pitch,
-            games.started_at IS NOT NULL AS started, games.finished_at IS NOT NULL AS finished,
-            games.clock_elapsed, games.clock_run_ms, games.clock_started_ms, games.timekeeper_code, games.timekeeper_id,
-            team_a.id AS team_a_id, team_a.name AS team_a_name, club_a.name AS club_a_name, club_a.logo AS club_a_logo,
-            team_a.shorthand_name AS team_a_shorthand,
-            team_b.id AS team_b_id, team_b.name AS team_b_name, club_b.name AS club_b_name, club_b.logo AS club_b_logo,
-            team_b.shorthand_name AS team_b_shorthand,
-            (SELECT team_id FROM game_events
-                WHERE game_id = games.id AND type_id = {flag_catch} AND reverted = 0 ORDER BY id LIMIT 1) AS flag_catch_team_id
-        FROM games
-        JOIN teams AS team_a ON team_a.id = games.team_a_id
-        JOIN teams AS team_b ON team_b.id = games.team_b_id
-        LEFT JOIN clubs AS club_a ON club_a.id = team_a.club_id
-        LEFT JOIN clubs AS club_b ON club_b.id = team_b.club_id
-        WHERE ({event} IS NULL OR games.event_id = {event}) AND ({game} IS NULL OR games.id = {game})
-        ORDER BY games.start_time, games.id"
-    )
-    .select_as::<GameRow>()
-    .await
+    payload
 }

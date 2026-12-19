@@ -4,8 +4,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use laravel::validation::invalid;
 
-use super::event_rosters::signed_up_club;
-use crate::models::{ClubUser, EventRoster, User};
+use crate::models::{ClubUser, EventRoster, EventTeam, User};
 
 /// Puts a player back in a roster place they were taken out of.
 pub async fn store(Authenticated(me): Authenticated<User>, Params(roster): Params<i64>) -> laravel::Result<NoContent> {
@@ -35,7 +34,7 @@ pub(super) async fn obstacle(place: &EventRoster) -> laravel::Result<Option<Stri
         return Ok(Some("That player has been deleted, so restore them first.".into()));
     }
 
-    let Some(club) = signed_up_club(place.event_id, place.team_id).await? else {
+    let Some(club) = EventTeam::club_of(place.event_id, place.team_id).await? else {
         return Ok(Some("That team is no longer at the event.".into()));
     };
 

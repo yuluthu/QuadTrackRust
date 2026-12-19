@@ -69,7 +69,7 @@ impl Game {
     }
 
     /// Games with their teams and clubs in start order, narrowed to an event, a game, or both.
-    pub async fn rows(event: Option<i64>, game: Option<i64>) -> laravel::Result<Vec<GameRow>> {
+    pub async fn listings(event: Option<i64>, game: Option<i64>) -> laravel::Result<Vec<GameListing>> {
         let flag_catch = GameEvent::FLAG_CATCH;
 
         db::query!(
@@ -151,7 +151,7 @@ impl Game {
 }
 
 #[derive(db::FromRow)]
-pub struct GameRow {
+pub struct GameListing {
     pub id: i64,
     pub start_time: DateTime,
     pub pitch: i32,
@@ -304,7 +304,7 @@ impl GameEvent {
     }
 
     /// The game's events that weren't removed, or one event either way, in game-clock order with their names.
-    pub async fn rows(game: Option<i64>, game_event: Option<i64>) -> laravel::Result<Vec<GameEventRow>> {
+    pub async fn listings(game: Option<i64>, game_event: Option<i64>) -> laravel::Result<Vec<GameEventListing>> {
         db::query!(
             "SELECT game_events.id, game_events.type_id, game_events.team_id, teams.name AS team_name,
                 game_events.player_id, users.name AS player_name, game_events.player_name AS entered_name,
@@ -323,7 +323,7 @@ impl GameEvent {
 }
 
 #[derive(db::FromRow)]
-pub struct GameEventRow {
+pub struct GameEventListing {
     pub id: i64,
     pub type_id: i32,
     pub team_id: i64,

@@ -2,14 +2,13 @@ use laravel::db;
 use laravel::http::{Created, NoContent};
 use laravel::model::create;
 use laravel::prelude::*;
-use laravel::time::Timestamp;
 use laravel::validation::{ValidatesRequest, invalid};
 use serde_json::{Value, json};
 
 use super::games::{can_timekeep, event_game};
 use super::route_id;
 use crate::events::GameUpdated;
-use crate::models::{Event, Game, GameEvent, User};
+use crate::models::{Event, EventRoster, Game, GameEvent, GameEventListing, User};
 use crate::support::{clock, scores, venue};
 
 /// Game minute from which a flag catch can be recorded.
@@ -63,7 +62,7 @@ impl ValidatesRequest for GameEventDetails {
             return Ok(false);
         }
 
-        live(event, game, route_id(request, "game_event")?)
+        GameEvent::find_live(event, game, route_id(request, "game_event")?)
             .await?
             .or_abort(404)?;
 
@@ -96,7 +95,7 @@ pub async fn store(
         input.player_id
     };
     let entry = match player {
-        Some(player) => roster_entry(event, input.team_id, Some(player), None).await?,
+        Some(player) => EventRoster::place(event, input.team_id, player).await?,
         None => None,
     };
 
@@ -108,16 +107,11 @@ pub async fn store(
 
     let id = db::transaction(async |_| {
         // Locking the game row makes a second scorer's request wait here, so both checks see the first one's event...
-        let finished = db::query!("SELECT finished_at IS NOT NULL FROM games WHERE id = {game} FOR UPDATE")
-            .select_one_as::<bool>()
-            .await?
-            .unwrap_or(false);
-
-        if finished {
+        if Game::lock(game).await?.is_some_and(|game| game.finished_at.is_some()) {
             invalid!("type" => "That game has finished.");
         }
 
-        if type_id == GameEvent::FLAG_CATCH && active_flag_catch(game).await?.is_some() {
+        if type_id == GameEvent::FLAG_CATCH && GameEvent::flag_catch(game).await?.is_some() {
             invalid!("type" => "The flag has already been caught.");
         }
 
@@ -141,8 +135,8 @@ pub async fn store(
         let created = create!(GameEvent {
             game_id: game,
             team_id: input.team_id,
-            player_id: entry.map(|(user, _)| user),
-            shirt_number: entry.and_then(|(_, shirt)| shirt),
+            player_id: entry.as_ref().map(|place| place.user_id),
+            shirt_number: entry.as_ref().and_then(|place| place.shirt_number),
             type_id,
             minute: input.minute,
             second: input.second,
@@ -167,15 +161,15 @@ pub async fn update(
     Params((event, game, game_event)): Params<(i64, i64, i64)>,
     Valid(input): Valid<GameEventDetails>,
 ) -> laravel::Result<Json<Value>> {
-    let (team, type_id) = live(event, game, game_event).await?.or_abort(404)?;
+    let mut record = GameEvent::find_live(event, game, game_event).await?.or_abort(404)?;
 
-    if type_id == GameEvent::TIMEOUT {
+    if record.type_id == GameEvent::TIMEOUT {
         invalid!(player_id => "A timeout is not credited to a player.");
     }
 
     let entry = match (input.player_id, input.shirt_number) {
-        (Some(player), _) => roster_entry(event, team, Some(player), None).await?,
-        (None, Some(shirt)) => roster_entry(event, team, None, Some(shirt)).await?,
+        (Some(player), _) => EventRoster::place(event, record.team_id, player).await?,
+        (None, Some(shirt)) => EventRoster::wearing(event, record.team_id, shirt).await?,
         (None, None) => None,
     };
 
@@ -185,16 +179,15 @@ pub async fn update(
 
     let (player_id, shirt_number, player_name) = match entry {
         // A rostered player's own name and number win over anything typed...
-        Some((user, shirt)) => (Some(user), shirt.or(input.shirt_number), None),
+        Some(place) => (Some(place.user_id), place.shirt_number.or(input.shirt_number), None),
         None => (None, input.shirt_number, input.player_name),
     };
-    let reason = if GameEvent::CARDS.contains(&type_id) {
+    let reason = if GameEvent::CARDS.contains(&record.type_id) {
         input.reason
     } else {
         None
     };
 
-    let mut record = GameEvent::find(game_event).await?.or_abort(404)?;
     laravel::model::update!(record {
         player_id,
         shirt_number,
@@ -233,18 +226,6 @@ pub async fn destroy(
     Ok(NoContent)
 }
 
-/// A game event that hasn't been removed, checked to belong to this event's game: its team and type.
-pub(super) async fn live(event: i64, game: i64, game_event: i64) -> laravel::Result<Option<(i64, i32)>> {
-    db::query!(
-        "SELECT game_events.team_id, game_events.type_id FROM game_events
-        JOIN games ON games.id = game_events.game_id
-        WHERE game_events.id = {game_event} AND game_events.game_id = {game}
-            AND games.event_id = {event} AND game_events.reverted = 0"
-    )
-    .select_one_as::<(i64, i32)>()
-    .await
-}
-
 /// How long the game's clock has actually run, in whole seconds.
 pub(super) fn run_second(game: &Game) -> i32 {
     (clock::run_ms(game.clock_run_ms, game.clock_started_ms) / 1000) as i32
@@ -258,13 +239,14 @@ pub(super) struct Outcome {
 /// A flag catch that puts the catching team ahead ends the game. Otherwise the target is the other team's score
 /// at the catch plus 3, and the game ends when either team reaches it.
 pub(super) async fn outcome(game: i64) -> laravel::Result<Outcome> {
-    let Some((catch, catcher)) = active_flag_catch(game).await? else {
+    let Some(catch) = GameEvent::flag_catch(game).await? else {
         return Ok(Outcome {
             finished: false,
             target: None,
         });
     };
 
+    let catcher = catch.team_id;
     let teams = Game::find(game).await?.or_abort(404)?;
     let other = if catcher == teams.team_a_id {
         teams.team_b_id
@@ -272,7 +254,7 @@ pub(super) async fn outcome(game: i64) -> laravel::Result<Outcome> {
         teams.team_a_id
     };
     // shortcut: "score at the catch" means events entered before it, so a goal entered late with an earlier clock time counts after the catch.
-    let at_catch = scores::for_game(game, Some(catch)).await?;
+    let at_catch = scores::for_game(game, Some(catch.id)).await?;
     let points = |team: i64| at_catch.get(&team).copied().unwrap_or(0);
 
     if points(catcher) > points(other) {
@@ -309,36 +291,6 @@ async fn settle(game: i64) -> laravel::Result<()> {
     Ok(())
 }
 
-/// The first flag catch that wasn't removed: its id and the catching team.
-async fn active_flag_catch(game: i64) -> laravel::Result<Option<(i64, i64)>> {
-    let flag_catch = GameEvent::FLAG_CATCH;
-
-    db::query!(
-        "SELECT id, team_id FROM game_events
-        WHERE game_id = {game} AND type_id = {flag_catch} AND reverted = 0
-        ORDER BY id LIMIT 1"
-    )
-    .select_one_as::<(i64, i64)>()
-    .await
-}
-
-/// The team's roster entry for this event matching the player or the shirt number: its user and shirt number.
-async fn roster_entry(
-    event: i64,
-    team: i64,
-    user: Option<i64>,
-    shirt: Option<i32>,
-) -> laravel::Result<Option<(i64, Option<i32>)>> {
-    db::query!(
-        "SELECT user_id, shirt_number FROM event_rosters
-        WHERE event_id = {event} AND team_id = {team} AND deleted_at IS NULL
-            AND ({user} IS NULL OR user_id = {user}) AND ({shirt} IS NULL OR shirt_number = {shirt})
-        LIMIT 1"
-    )
-    .select_one_as::<(i64, Option<i32>)>()
-    .await
-}
-
 fn type_id(kind: &str, card: Option<&str>) -> i32 {
     match (kind, card) {
         ("goal", _) => GameEvent::GOAL,
@@ -363,69 +315,41 @@ fn kind(type_id: i32) -> (&'static str, Option<&'static str>) {
 
 /// The game's events that weren't removed, in game-clock order.
 pub(super) async fn for_game(game: i64) -> laravel::Result<Vec<Value>> {
-    Ok(rows(Some(game), None).await?.iter().map(Row::payload).collect())
+    Ok(GameEvent::listings(Some(game), None)
+        .await?
+        .iter()
+        .map(payload)
+        .collect())
 }
 
 async fn find(game_event: i64) -> laravel::Result<Value> {
-    Ok(rows(None, Some(game_event)).await?.first().or_abort(404)?.payload())
+    Ok(payload(
+        GameEvent::listings(None, Some(game_event))
+            .await?
+            .first()
+            .or_abort(404)?,
+    ))
 }
 
-#[derive(db::FromRow)]
-struct Row {
-    id: i64,
-    type_id: i32,
-    team_id: i64,
-    team_name: String,
-    player_id: Option<i64>,
-    player_name: Option<String>,
-    entered_name: Option<String>,
-    shirt_number: Option<i32>,
-    reason: Option<String>,
-    released_second: Option<i32>,
-    run_second: i32,
-    minute: i32,
-    second: i32,
-    created_at: Option<Timestamp>,
-}
+fn payload(event: &GameEventListing) -> Value {
+    let (kind, card) = kind(event.type_id);
 
-impl Row {
-    fn payload(&self) -> Value {
-        let (kind, card) = kind(self.type_id);
-
-        json!({
-            "id": self.id,
-            "type": kind,
-            "card": card,
-            "team_id": self.team_id,
-            "team_name": self.team_name,
-            "player_id": self.player_id,
-            "player_name": self.player_name.as_ref().or(self.entered_name.as_ref()),
-            "shirt_number": self.shirt_number,
-            "reason": self.reason,
-            "released_second": self.released_second,
-            "run_second": self.run_second,
-            "minute": self.minute,
-            "second": self.second,
-            // When it was entered, for the browser to show in the viewer's local time...
-            "recorded_at": self.created_at.and_then(|at| at.in_tz(venue::TIMEZONE).ok())
-                .map(|at| at.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
-        })
-    }
-}
-
-async fn rows(game: Option<i64>, game_event: Option<i64>) -> laravel::Result<Vec<Row>> {
-    db::query!(
-        "SELECT game_events.id, game_events.type_id, game_events.team_id, teams.name AS team_name,
-            game_events.player_id, users.name AS player_name, game_events.player_name AS entered_name,
-            game_events.shirt_number, game_events.reason, game_events.released_second, game_events.run_second,
-            game_events.minute, game_events.second, game_events.created_at
-        FROM game_events
-        JOIN teams ON teams.id = game_events.team_id
-        LEFT JOIN users ON users.id = game_events.player_id AND users.deleted_at IS NULL
-        WHERE ({game} IS NULL OR (game_events.game_id = {game} AND game_events.reverted = 0))
-            AND ({game_event} IS NULL OR game_events.id = {game_event})
-        ORDER BY game_events.minute, game_events.second, game_events.id"
-    )
-    .select_as::<Row>()
-    .await
+    json!({
+        "id": event.id,
+        "type": kind,
+        "card": card,
+        "team_id": event.team_id,
+        "team_name": event.team_name,
+        "player_id": event.player_id,
+        "player_name": event.player_name.as_ref().or(event.entered_name.as_ref()),
+        "shirt_number": event.shirt_number,
+        "reason": event.reason,
+        "released_second": event.released_second,
+        "run_second": event.run_second,
+        "minute": event.minute,
+        "second": event.second,
+        // When it was entered, for the browser to show in the viewer's local time...
+        "recorded_at": event.created_at.and_then(|at| at.in_tz(venue::TIMEZONE).ok())
+            .map(|at| at.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
+    })
 }

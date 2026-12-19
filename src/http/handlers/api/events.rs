@@ -1,5 +1,4 @@
 use laravel::auth::Auth;
-use laravel::db;
 use laravel::http::{Created, NoContent, UploadedFile};
 use laravel::model::{create, update};
 use laravel::prelude::*;
@@ -8,7 +7,7 @@ use laravel::validation::{Rule, Rules, ValidatesRequest};
 use serde_json::{Value, json};
 
 use super::{can_manage_events, event_admins, event_rosters, games, route_id};
-use crate::models::{Event, User};
+use crate::models::{Event, EventTeam, Game, Team, User};
 use crate::support::{logo, venue};
 
 #[laravel::input]
@@ -49,10 +48,7 @@ impl ValidatesRequest for EventDetails {
 
         let event = route_id(request, "event")?;
         // Fewer pitches than a game is already on would strand that game...
-        let in_use = db::query!("SELECT CAST(COALESCE(MAX(pitch), 0) AS SIGNED) FROM games WHERE event_id = {event}")
-            .select_one_as::<i64>()
-            .await?
-            .unwrap_or(0);
+        let in_use = Game::highest_pitch(event).await?.unwrap_or(0);
         let fewest = in_use.max(1);
         let too_few = if in_use > 1 {
             format!("A game is on pitch {in_use}, so there must be at least {in_use} pitches.")
@@ -75,21 +71,8 @@ impl ValidatesRequest for EventDetails {
 }
 
 pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
-    let events = db::query!(
-        "SELECT id, name, logo, event_type, date_start, date_end FROM events ORDER BY date_start DESC, name"
-    )
-    .select_as::<(i64, String, Option<String>, i32, Date, Date)>()
-    .await?;
-
     Ok(Json(json!({
-        "events": events.into_iter().map(|(id, name, logo, event_type, date_start, date_end)| json!({
-            "id": id,
-            "name": name,
-            "logo": logo::url(logo.as_deref()),
-            "event_type": event_type,
-            "date_start": date_start,
-            "date_end": date_end,
-        })).collect::<Vec<_>>(),
+        "events": Event::latest_first().await?.iter().map(summary).collect::<Vec<_>>(),
         "canCreate": can_manage_events(auth.user().await?.as_ref(), None).await?,
     })))
 }
@@ -102,37 +85,20 @@ pub async fn show(auth: Auth<User>, Params(event): Params<i64>) -> laravel::Resu
     let can_add_teams = can_edit && venue::is_today_or_later(record.date_start)?;
     let can_add_games = can_edit && venue::is_today_or_later(record.date_end)?;
 
-    let teams = db::query!(
-        "SELECT teams.id, teams.name, clubs.name, event_teams.active FROM event_teams
-        JOIN teams ON teams.id = event_teams.team_id
-        LEFT JOIN clubs ON clubs.id = teams.club_id
-        WHERE event_teams.event_id = {event}
-        ORDER BY teams.name"
-    )
-    .select_as::<(i64, String, Option<String>, bool)>()
-    .await?;
-
     let available_teams = if can_add_teams {
-        db::query!(
-            "SELECT teams.id, teams.name, clubs.name FROM teams
-            LEFT JOIN clubs ON clubs.id = teams.club_id
-            WHERE teams.deleted_at IS NULL
-                AND teams.id NOT IN (SELECT team_id FROM event_teams WHERE event_id = {event})
-            ORDER BY teams.name"
-        )
-        .select_as::<(i64, String, Option<String>)>()
-        .await?
-        .into_iter()
-        .map(|(id, name, club_name)| json!({ "id": id, "name": name, "club_name": club_name }))
-        .collect()
+        Team::not_signed_up(event)
+            .await?
+            .into_iter()
+            .map(|(id, name, club_name)| json!({ "id": id, "name": name, "club_name": club_name }))
+            .collect()
     } else {
         vec![]
     };
 
     Ok(Json(json!({
         "event": payload(&record),
-        "teams": teams.into_iter().map(|(id, name, club_name, active)| json!({
-            "id": id, "name": name, "club_name": club_name, "active": active,
+        "teams": EventTeam::signed_up(event).await?.into_iter().map(|team| json!({
+            "id": team.id, "name": team.name, "club_name": team.club_name, "active": team.active,
         })).collect::<Vec<_>>(),
         "canEdit": can_edit,
         "canAddTeams": can_add_teams,
@@ -161,14 +127,7 @@ pub async fn store(
     })
     .await?;
 
-    Ok(Created(json!({
-        "id": event.id,
-        "name": event.name,
-        "logo": logo::url(event.logo.as_deref()),
-        "event_type": event.event_type,
-        "date_start": event.date_start,
-        "date_end": event.date_end,
-    })))
+    Ok(Created(summary(&event)))
 }
 
 pub async fn update(
@@ -193,7 +152,7 @@ pub async fn update(
     Ok(NoContent)
 }
 
-fn payload(event: &Event) -> Value {
+fn summary(event: &Event) -> Value {
     json!({
         "id": event.id,
         "name": event.name,
@@ -201,7 +160,13 @@ fn payload(event: &Event) -> Value {
         "event_type": event.event_type,
         "date_start": event.date_start,
         "date_end": event.date_end,
-        "pitches": event.pitches,
-        "timeouts": event.timeouts,
     })
+}
+
+fn payload(event: &Event) -> Value {
+    let mut payload = summary(event);
+    payload["pitches"] = json!(event.pitches);
+    payload["timeouts"] = json!(event.timeouts);
+
+    payload
 }

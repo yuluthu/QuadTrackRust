@@ -1,11 +1,10 @@
 use laravel::broadcast::{self, Broadcast, Channel};
-use laravel::db;
 use laravel::event::Event;
 use laravel::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::models::GameEvent;
+use crate::models::{Game, GameEvent};
 use crate::support::clock::Clock;
 use crate::support::scores;
 
@@ -73,41 +72,18 @@ impl GameUpdated {
     }
 
     async fn live(game_id: i64) -> laravel::Result<LiveGame> {
-        #[derive(db::FromRow)]
-        struct Row {
-            team_a_id: i64,
-            team_b_id: i64,
-            started: bool,
-            finished: bool,
-            clock_elapsed: i64,
-            clock_run_ms: i64,
-            clock_started_ms: Option<i64>,
-            flag_catch_team_id: Option<i64>,
-        }
-
-        let flag_catch = GameEvent::FLAG_CATCH;
-
-        let row = db::query!(
-            "SELECT team_a_id, team_b_id, started_at IS NOT NULL AS started, finished_at IS NOT NULL AS finished,
-                clock_elapsed, clock_run_ms, clock_started_ms,
-                (SELECT team_id FROM game_events
-                    WHERE game_id = games.id AND type_id = {flag_catch} AND reverted = 0 ORDER BY id LIMIT 1) AS flag_catch_team_id
-            FROM games WHERE id = {game_id}"
-        )
-        .select_one_as::<Row>()
-        .await?
-        .or_abort(404)?;
-
+        let game = Game::find(game_id).await?.or_abort(404)?;
+        let flag_catch = GameEvent::flag_catch(game_id).await?;
         let scores = scores::for_game(game_id, None).await?;
 
         Ok(LiveGame {
             game_id,
-            started: row.started,
-            finished: row.finished,
-            clock: Clock::of(row.clock_elapsed, row.clock_run_ms, row.clock_started_ms),
-            team_a_score: scores.get(&row.team_a_id).copied().unwrap_or(0),
-            team_b_score: scores.get(&row.team_b_id).copied().unwrap_or(0),
-            flag_catch_team_id: row.flag_catch_team_id,
+            started: game.started_at.is_some(),
+            finished: game.finished_at.is_some(),
+            clock: Clock::of(game.clock_elapsed, game.clock_run_ms, game.clock_started_ms),
+            team_a_score: scores.get(&game.team_a_id).copied().unwrap_or(0),
+            team_b_score: scores.get(&game.team_b_id).copied().unwrap_or(0),
+            flag_catch_team_id: flag_catch.map(|event| event.team_id),
         })
     }
 }

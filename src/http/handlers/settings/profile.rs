@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::time::Timestamp;
 use serde_json::json;
 
-use crate::models::{User, UserRefereeTest};
+use crate::models::{RefereeTest, User, UserRefereeTest};
 
 #[laravel::input]
 #[validate(authenticated)]
@@ -22,19 +22,12 @@ pub struct ProfileDetails {
 }
 
 pub async fn edit(Authenticated(user): Authenticated<User>) -> laravel::Result<Page> {
-    let id = user.id;
-    let tests = db::query!(
-        "SELECT referee_tests.id, referee_tests.name, user_referee_tests.id IS NOT NULL AS passed
-        FROM referee_tests
-        LEFT JOIN user_referee_tests
-            ON user_referee_tests.referee_test_id = referee_tests.id AND user_referee_tests.user_id = {id}
-        ORDER BY referee_tests.id"
-    )
-    .select_as::<(i64, String, bool)>()
-    .await?
-    .into_iter()
-    .map(|(id, name, passed)| json!({ "id": id, "name": name, "passed": passed }))
-    .collect::<Vec<_>>();
+    let passed = UserRefereeTest::of_user(user.id).await?;
+    let tests = RefereeTest::names()
+        .await?
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name, "passed": passed.contains(&id) }))
+        .collect::<Vec<_>>();
 
     Ok(inertia::render("settings/profile", props! { refereeTests => tests }))
 }

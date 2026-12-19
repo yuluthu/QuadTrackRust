@@ -6,7 +6,7 @@ use laravel::prelude::*;
 use laravel::validation::{Rule, Rules, ValidatesRequest, invalid};
 use serde_json::{Value, json};
 
-use super::{can_manage_club, is_admin};
+use super::{can_manage_club, is_admin, teams};
 use crate::models::{Club, ClubUser, Role, Team, User, UserRole};
 use crate::support::{logo, uk_places};
 
@@ -45,31 +45,10 @@ impl ValidatesRequest for ClubDetails {
 }
 
 pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
-    #[derive(db::FromRow)]
-    struct Row {
-        id: i64,
-        name: String,
-        logo: Option<String>,
-        club_type: i32,
-        active: bool,
-        teams_count: i64,
-        players_count: i64,
-    }
-
-    let clubs = db::query!(
-        "SELECT clubs.id, clubs.name, clubs.logo, clubs.club_type, clubs.active,
-            (SELECT COUNT(*) FROM teams WHERE teams.club_id = clubs.id AND teams.deleted_at IS NULL) AS teams_count,
-            (SELECT COUNT(*) FROM club_user JOIN users ON users.id = club_user.user_id
-                WHERE club_user.club_id = clubs.id AND users.deleted_at IS NULL) AS players_count
-        FROM clubs ORDER BY clubs.name"
-    )
-    .select_as::<Row>()
-    .await?;
-
     let site_admin = is_admin(auth.user().await?.as_ref()).await?;
 
     Ok(Json(json!({
-        "clubs": clubs.into_iter().map(|club| json!({
+        "clubs": Club::with_counts().await?.into_iter().map(|club| json!({
             "id": club.id,
             "name": club.name,
             "logo": logo::url(club.logo.as_deref()),
@@ -80,7 +59,7 @@ pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
         })).collect::<Vec<_>>(),
         "locations": uk_places(),
         "canAssignAdmin": site_admin,
-        "adminChoices": if site_admin { people().await? } else { vec![] },
+        "adminChoices": if site_admin { people(User::names().await?) } else { vec![] },
     })))
 }
 
@@ -90,37 +69,12 @@ pub async fn show(auth: Auth<User>, Params(club): Params<i64>) -> laravel::Resul
     let can_edit = can_manage_club(user.as_ref(), club).await?;
     let site_admin = is_admin(user.as_ref()).await?;
 
-    let teams = db::query!("SELECT id, name, shorthand_name, club_id FROM teams WHERE club_id = {club} AND deleted_at IS NULL ORDER BY name")
-        .select_as::<(i64, String, Option<String>, i64)>()
-        .await?;
-
-    let members = db::query!(
-        "SELECT users.id, users.name FROM club_user
-        JOIN users ON users.id = club_user.user_id
-        WHERE club_user.club_id = {club} AND users.deleted_at IS NULL
-        ORDER BY users.name"
-    )
-    .select_as::<(i64, String)>()
-    .await?;
-
     // No emails: club admins only need names to pick a player.
     let users = if can_edit {
-        db::query!(
-            "SELECT id, name FROM users
-            WHERE deleted_at IS NULL AND id NOT IN (SELECT user_id FROM club_user)
-            ORDER BY name"
-        )
-        .select_as::<(i64, String)>()
-        .await?
+        User::names_without_club().await?
     } else {
         vec![]
     };
-
-    let club_admin = Role::CLUB_ADMIN;
-    let admin_ids =
-        db::query!("SELECT user_id FROM user_roles WHERE role_id = {club_admin} AND club_id = {club} AND deleted_at IS NULL ORDER BY id")
-            .select_as::<i64>()
-            .await?;
 
     Ok(Json(json!({
         "club": {
@@ -130,16 +84,14 @@ pub async fn show(auth: Auth<User>, Params(club): Params<i64>) -> laravel::Resul
             "club_type": record.club_type,
             "location": record.location,
             "active": record.active,
-            "admin_ids": admin_ids,
+            "admin_ids": UserRole::club_admin_ids(club).await?,
         },
         "locations": uk_places(),
-        "teams": teams.into_iter().map(|(id, name, shorthand_name, club_id)| json!({
-            "id": id, "name": name, "shorthand_name": shorthand_name, "club_id": club_id,
-        })).collect::<Vec<_>>(),
+        "teams": Team::in_clubs(&[club]).await?.iter().map(teams::payload).collect::<Vec<_>>(),
         "canEdit": can_edit,
         "canAssignAdmin": site_admin,
-        "members": members.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
-        "users": users.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "members": ClubUser::members_of(&[club]).await?.into_iter().map(|(_, id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "users": people(users),
     })))
 }
 
@@ -223,14 +175,9 @@ pub async fn update(
     Ok(NoContent)
 }
 
-/// Everyone, for a site admin to choose a club admin from.
-async fn people() -> laravel::Result<Vec<Value>> {
-    Ok(
-        db::query!("SELECT id, name FROM users WHERE deleted_at IS NULL ORDER BY name")
-            .select_as::<(i64, String)>()
-            .await?
-            .into_iter()
-            .map(|(id, name)| json!({ "id": id, "name": name }))
-            .collect(),
-    )
+fn people(names: Vec<(i64, String)>) -> Vec<Value> {
+    names
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect()
 }

@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use laravel::validation::{Rule, Rules, ValidatesRequest};
 use serde_json::{Value, json};
 
-use crate::models::{Club, Event, EventRoster, EventTeam, Game, GameEvent, Role, Team, User};
+use crate::models::{Club, Event, EventRoster, EventTeam, Game, GameEvent, Team, User, UserRole};
 use crate::support::venue;
 
 #[laravel::input]
@@ -35,41 +35,18 @@ impl ValidatesRequest for TeamDetails {
 }
 
 pub async fn index(Authenticated(user): Authenticated<User>) -> laravel::Result<Json<Value>> {
-    let clubs: Vec<(i64, String)>;
-    let teams: Vec<(i64, String, Option<String>, i64)>;
-
-    if user.is_admin().await? {
-        clubs = db::query!("SELECT id, name FROM clubs ORDER BY name")
-            .select_as()
-            .await?;
-        teams =
-            db::query!("SELECT id, name, shorthand_name, club_id FROM teams WHERE deleted_at IS NULL ORDER BY name")
-                .select_as()
-                .await?;
+    let mut clubs = Club::by_name().await?;
+    let teams = if user.is_admin().await? {
+        Team::by_name().await?
     } else {
-        let (role, me) = (Role::CLUB_ADMIN, user.id);
-        clubs = db::query!(
-            "SELECT id, name FROM clubs
-            WHERE id IN (SELECT club_id FROM user_roles WHERE role_id = {role} AND user_id = {me} AND deleted_at IS NULL)
-            ORDER BY name"
-        )
-        .select_as()
-        .await?;
-        teams = db::query!(
-            "SELECT id, name, shorthand_name, club_id FROM teams
-            WHERE club_id IN (SELECT club_id FROM user_roles WHERE role_id = {role} AND user_id = {me} AND deleted_at IS NULL)
-                AND deleted_at IS NULL
-            ORDER BY name"
-        )
-        .select_as()
-        .await?;
-    }
+        let own = UserRole::clubs_run_by(user.id).await?;
+        clubs.retain(|club| own.contains(&club.id));
+        Team::in_clubs(&own).await?
+    };
 
     Ok(Json(json!({
-        "clubs": clubs.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
-        "teams": teams.into_iter().map(|(id, name, shorthand_name, club_id)| json!({
-            "id": id, "name": name, "shorthand_name": shorthand_name, "club_id": club_id,
-        })).collect::<Vec<_>>(),
+        "clubs": clubs.into_iter().map(|club| json!({ "id": club.id, "name": club.name })).collect::<Vec<_>>(),
+        "teams": teams.iter().map(payload).collect::<Vec<_>>(),
     })))
 }
 
@@ -86,12 +63,7 @@ pub async fn store(
     })
     .await?;
 
-    Ok(Created(json!({
-        "id": team.id,
-        "name": team.name,
-        "shorthand_name": team.shorthand_name,
-        "club_id": team.club_id,
-    })))
+    Ok(Created(payload(&team)))
 }
 
 pub async fn update(
@@ -159,4 +131,13 @@ pub async fn destroy(
     .await?;
 
     Ok(NoContent)
+}
+
+pub(super) fn payload(team: &Team) -> Value {
+    json!({
+        "id": team.id,
+        "name": team.name,
+        "shorthand_name": team.shorthand_name,
+        "club_id": team.club_id,
+    })
 }

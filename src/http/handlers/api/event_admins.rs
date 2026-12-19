@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 
-use laravel::db;
 use laravel::http::NoContent;
 use laravel::model::create;
 use laravel::prelude::*;
 use laravel::validation::invalid;
 use serde_json::{Value, json};
 
-use crate::models::{Event, Role, User, UserRole};
+use crate::models::{ClubUser, Event, EventRoster, Role, User, UserRole};
 
 #[laravel::input]
 #[validate(authenticated)]
@@ -76,64 +75,29 @@ pub async fn destroy(
 /// Admins of this event only, not the global event admins, with their team here if they're on a roster.
 pub(super) async fn admins_for(event: i64) -> laravel::Result<Vec<Value>> {
     let global = global_roles().await?;
-    let role = Role::EVENT_ADMIN;
 
-    Ok(db::query!(
-        "SELECT users.id, users.name, teams.name FROM user_roles
-        JOIN users ON users.id = user_roles.user_id
-        LEFT JOIN event_rosters ON event_rosters.user_id = user_roles.user_id AND event_rosters.event_id = {event}
-            AND event_rosters.deleted_at IS NULL
-        LEFT JOIN teams ON teams.id = event_rosters.team_id
-        WHERE user_roles.role_id = {role} AND user_roles.event_id = {event} AND user_roles.deleted_at IS NULL
-        ORDER BY users.name"
-    )
-    .select_as::<(i64, String, Option<String>)>()
-    .await?
-    .into_iter()
-    .map(|(id, name, team)| json!({ "id": id, "name": name, "team": team, "global_role": global.get(&id) }))
-    .collect())
+    Ok(UserRole::event_admins(event)
+        .await?
+        .into_iter()
+        .map(|(id, name, team)| json!({ "id": id, "name": name, "team": team, "global_role": global.get(&id) }))
+        .collect())
 }
 
 /// Everyone who could be made an admin of this event, the likeliest first: on its rosters, then admins of other events.
 pub(super) async fn choices(event: i64) -> laravel::Result<Vec<Value>> {
-    let role = Role::EVENT_ADMIN;
-
-    // A player is on one team's roster per event...
-    let team_of: HashMap<i64, String> = db::query!(
-        "SELECT event_rosters.user_id, teams.name FROM event_rosters
-        JOIN teams ON teams.id = event_rosters.team_id
-        WHERE event_rosters.event_id = {event} AND event_rosters.deleted_at IS NULL"
-    )
-    .select_as::<(i64, String)>()
-    .await?
-    .into_iter()
-    .collect();
-
-    let past_admins: Vec<i64> = db::query!(
-        "SELECT user_id FROM user_roles
-        WHERE role_id = {role} AND event_id IS NOT NULL AND event_id <> {event} AND deleted_at IS NULL"
-    )
-    .select_as::<i64>()
-    .await?;
-
-    // A user belongs to one club at most...
-    let club_of: HashMap<i64, String> =
-        db::query!("SELECT club_user.user_id, clubs.name FROM club_user JOIN clubs ON clubs.id = club_user.club_id")
-            .select_as::<(i64, String)>()
-            .await?
-            .into_iter()
-            .collect();
-
+    let team_of = EventRoster::team_names(event).await?;
+    let club_of = ClubUser::clubs_by_user().await?;
     let global = global_roles().await?;
 
-    let mut people = db::query!(
-        "SELECT id, name FROM users
-        WHERE deleted_at IS NULL
-            AND id NOT IN (SELECT user_id FROM user_roles WHERE role_id = {role} AND event_id = {event} AND deleted_at IS NULL)
-        ORDER BY name"
-    )
-    .select_as::<(i64, String)>()
-    .await?;
+    let (here, elsewhere): (Vec<_>, Vec<_>) = UserRole::single_event_roles()
+        .await?
+        .into_iter()
+        .partition(|role| role.event_id == Some(event));
+    let admins: Vec<i64> = here.into_iter().map(|role| role.user_id).collect();
+    let past_admins: Vec<i64> = elsewhere.into_iter().map(|role| role.user_id).collect();
+
+    let mut people = User::names().await?;
+    people.retain(|(id, _)| !admins.contains(id));
 
     let rank = |id: &i64| {
         if team_of.contains_key(id) {
@@ -154,7 +118,7 @@ pub(super) async fn choices(event: i64) -> laravel::Result<Vec<Value>> {
                 "id": id,
                 "name": name,
                 "team": team_of.get(&id),
-                "club": club_of.get(&id),
+                "club": club_of.get(&id).map(|(_, club)| club),
                 "past_admin": past_admins.contains(&id),
                 "global_role": global.get(&id),
             })
@@ -164,26 +128,19 @@ pub(super) async fn choices(event: i64) -> laravel::Result<Vec<Value>> {
 
 /// A label for each user who runs every event; site admin wins over global event admin.
 async fn global_roles() -> laravel::Result<HashMap<i64, &'static str>> {
-    let (site_admin, event_admin) = (Role::SITE_ADMIN, Role::EVENT_ADMIN);
-
     // Site admin rows come last, so they overwrite...
-    Ok(db::query!(
-        "SELECT user_id, role_id FROM user_roles
-        WHERE role_id IN ({site_admin}, {event_admin}) AND club_id IS NULL AND event_id IS NULL AND deleted_at IS NULL
-        ORDER BY role_id DESC"
-    )
-    .select_as::<(i64, i64)>()
-    .await?
-    .into_iter()
-    .map(|(user, role)| {
-        (
-            user,
-            if role == site_admin {
-                "Site admin"
-            } else {
-                "Global event admin"
-            },
-        )
-    })
-    .collect())
+    Ok(UserRole::global_event_roles()
+        .await?
+        .into_iter()
+        .map(|role| {
+            (
+                role.user_id,
+                if role.role_id == Role::SITE_ADMIN {
+                    "Site admin"
+                } else {
+                    "Global event admin"
+                },
+            )
+        })
+        .collect())
 }

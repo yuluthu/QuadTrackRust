@@ -1,4 +1,3 @@
-use laravel::db;
 use laravel::http::Created;
 use laravel::model::create;
 use laravel::prelude::*;
@@ -52,17 +51,13 @@ pub async fn store(
     })
     .await?;
 
-    let team = input.team_id;
-    let (id, name, club_name) = db::query!(
-        "SELECT teams.id, teams.name, clubs.name FROM teams
-        LEFT JOIN clubs ON clubs.id = teams.club_id
-        WHERE teams.id = {team}"
-    )
-    .select_one_as::<(i64, String, Option<String>)>()
-    .await?
-    .or_abort(404)?;
+    let team = EventTeam::signed_up(event)
+        .await?
+        .into_iter()
+        .find(|team| team.id == input.team_id)
+        .or_abort(404)?;
 
     Ok(Created(
-        json!({ "id": id, "name": name, "club_name": club_name, "active": true }),
+        json!({ "id": team.id, "name": team.name, "club_name": team.club_name, "active": team.active }),
     ))
 }

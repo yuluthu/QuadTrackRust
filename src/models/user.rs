@@ -374,6 +374,14 @@ pub struct UserRefereeTest {
 }
 
 impl UserRefereeTest {
+    /// The referee tests the user has passed.
+    pub async fn of_user(user: i64) -> laravel::Result<Vec<i64>> {
+        Self::query()
+            .filter(Self::user_id.eq(user))
+            .pluck(Self::referee_test_id)
+            .await
+    }
+
     /// The referee tests each user has passed, in test order.
     pub async fn by_user() -> laravel::Result<HashMap<i64, Vec<i64>>> {
         let mut tests: HashMap<i64, Vec<i64>> = HashMap::new();

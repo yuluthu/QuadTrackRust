@@ -1,12 +1,10 @@
 use std::collections::HashMap;
 
 use laravel::auth::Auth;
-use laravel::db;
 use laravel::prelude::*;
-use laravel::time::civil::DateTime;
 use serde::Serialize;
 
-use crate::models::{GameEvent, Position, User};
+use crate::models::{Event, EventRoster, Game, GameOfficial, Position, Team, UpcomingGame, User};
 use crate::support::clock::Clock;
 use crate::support::{logo, scores, venue};
 
@@ -31,7 +29,7 @@ pub struct Board {
     fixtures: Vec<Fixture>,
 }
 
-#[derive(Serialize, db::FromRow)]
+#[derive(Serialize)]
 struct BoardEvent {
     id: i64,
     name: String,
@@ -61,21 +59,6 @@ struct Fixture {
     role: Option<String>,
 }
 
-#[derive(db::FromRow)]
-struct BoardGame {
-    id: i64,
-    event_id: i64,
-    team_a_id: i64,
-    team_b_id: i64,
-    start_time: DateTime,
-    pitch: i32,
-    started: bool,
-    clock_elapsed: i64,
-    clock_run_ms: i64,
-    clock_started_ms: Option<i64>,
-    flag_catch_team_id: Option<i64>,
-}
-
 /// With `roster`, only the user's own games: their team plays (they're on its roster at
 /// that game's event), or they're scheduled to officiate.
 pub async fn payload(roster: bool, user: Option<i64>) -> Board {
@@ -98,36 +81,9 @@ pub async fn payload(roster: bool, user: Option<i64>) -> Board {
 async fn build(roster: bool, user: Option<i64>) -> laravel::Result<Board> {
     let now = venue::clock()?;
     let cutoff = now.checked_sub(3.hours())?;
-    let user_id = user.unwrap_or(0);
-    let flag_catch = GameEvent::FLAG_CATCH;
-
-    // Deleted teams too: a game they played can still be on the board...
-    let teams = db::query!(
-        "SELECT teams.id, teams.name, clubs.logo FROM teams
-        LEFT JOIN clubs ON clubs.id = teams.club_id
-        ORDER BY teams.name"
-    )
-    .select_as::<(i64, String, Option<String>)>()
-    .await?;
-
-    let games = db::query!(
-        "SELECT games.id, games.event_id, games.team_a_id, games.team_b_id, games.start_time, games.pitch,
-            games.started_at IS NOT NULL AS started, games.clock_elapsed, games.clock_run_ms, games.clock_started_ms,
-            (SELECT team_id FROM game_events
-                WHERE game_id = games.id AND type_id = {flag_catch} AND reverted = 0 ORDER BY id LIMIT 1) AS flag_catch_team_id
-        FROM games
-        WHERE games.start_time >= {cutoff}
-            AND (NOT {roster}
-                OR EXISTS (SELECT 1 FROM event_rosters
-                    WHERE event_rosters.event_id = games.event_id AND event_rosters.user_id = {user_id}
-                        AND event_rosters.team_id IN (games.team_a_id, games.team_b_id) AND event_rosters.deleted_at IS NULL)
-                OR EXISTS (SELECT 1 FROM game_officials
-                    WHERE game_officials.game_id = games.id AND game_officials.user_id = {user_id}))
-        ORDER BY games.start_time, games.id
-        LIMIT 8"
-    )
-    .select_as::<BoardGame>()
-    .await?;
+    let teams = Team::with_club_logo().await?;
+    // A guest's own games are nobody's...
+    let games = Game::upcoming(cutoff, roster.then(|| user.unwrap_or(0))).await?;
 
     let game_ids: Vec<i64> = games.iter().map(|game| game.id).collect();
     let goals = scores::for_games(&game_ids, None).await?;
@@ -140,16 +96,11 @@ async fn build(roster: bool, user: Option<i64>) -> laravel::Result<Board> {
         }
     }
 
-    let names: HashMap<i64, String> = if event_ids.is_empty() {
-        HashMap::new()
-    } else {
-        db::query!("SELECT id, name FROM events WHERE id IN ({...event_ids})")
-            .select_as::<BoardEvent>()
-            .await?
-            .into_iter()
-            .map(|event| (event.id, event.name))
-            .collect()
-    };
+    let names: HashMap<i64, String> = Event::find_many(event_ids.clone())
+        .await?
+        .into_iter()
+        .map(|event| (event.id, event.name))
+        .collect();
 
     let team_names: HashMap<i64, String> = teams.iter().map(|(id, name, _)| (*id, name.clone())).collect();
     let roles = match user {
@@ -204,7 +155,7 @@ async fn build(roster: bool, user: Option<i64>) -> laravel::Result<Board> {
 
 /// What the user does in each game: "Playing for Harriers", or their officials position.
 async fn roles(
-    games: &[BoardGame],
+    games: &[UpcomingGame],
     user: i64,
     team_names: &HashMap<i64, String>,
 ) -> laravel::Result<HashMap<i64, String>> {
@@ -215,22 +166,18 @@ async fn roles(
     let event_ids: Vec<i64> = games.iter().map(|game| game.event_id).collect();
     let game_ids: Vec<i64> = games.iter().map(|game| game.id).collect();
 
-    let team_at: HashMap<i64, i64> = db::query!(
-        "SELECT event_id, team_id FROM event_rosters
-        WHERE user_id = {user} AND event_id IN ({...event_ids}) AND deleted_at IS NULL"
-    )
-    .select_as::<(i64, i64)>()
-    .await?
-    .into_iter()
-    .collect();
+    let team_at: HashMap<i64, i64> = EventRoster::of_user(user, &event_ids)
+        .await?
+        .into_iter()
+        .map(|place| (place.event_id, place.team_id))
+        .collect();
 
-    let positions: HashMap<i64, i32> = db::query!(
-        "SELECT game_id, position FROM game_officials WHERE user_id = {user} AND game_id IN ({...game_ids})"
-    )
-    .select_as::<(i64, i32)>()
-    .await?
-    .into_iter()
-    .collect();
+    let positions: HashMap<i64, i32> = GameOfficial::of_games(&game_ids)
+        .await?
+        .into_iter()
+        .filter(|official| official.user_id == user)
+        .map(|official| (official.game_id, official.position))
+        .collect();
 
     let mut roles = HashMap::new();
 
