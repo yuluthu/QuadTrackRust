@@ -1,0 +1,99 @@
+name: Deploy
+
+# Every push to main (production) or dev (development): run CI, then build the
+# binary and assets and copy them to the Linux server over SSH as a new release.
+# Each branch deploys with its GitHub environment's settings. Server setup: deploy/README.md.
+
+on:
+    push:
+        branches: [main, dev]
+
+# One deploy at a time per branch; a newer push waits rather than cancelling one mid-upload.
+concurrency:
+    group: deploy-${{ github.ref_name }}
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+jobs:
+    ci:
+        uses: ./.github/workflows/ci.yml
+
+    deploy:
+        needs: ci
+        runs-on: ubuntu-latest
+        # Variables and secrets set on the environment override the repository-wide ones.
+        environment: ${{ github.ref_name == 'main' && 'production' || 'development' }}
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+        steps:
+            # Unset development variables fall back to the repository's production ones,
+            # which would deploy dev over the live site.
+            - name: Check the development environment is set up
+              if: github.ref_name != 'main' && vars.DEPLOY_ENVIRONMENT != 'development'
+              run: |
+                  echo "Set DEPLOY_ENVIRONMENT=development and the other DEPLOY_* variables on the development environment first (see deploy/README.md)." >&2
+                  exit 1
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+              with:
+                  toolchain: stable
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - name: Build binary
+              run: cargo build --release
+
+            - name: Build assets
+              env:
+                  # Baked into the JavaScript: set them under
+                  # Settings > Secrets and variables > Actions > Variables.
+                  VITE_APP_NAME: ${{ vars.VITE_APP_NAME }}
+                  VITE_REVERB_APP_KEY: ${{ vars.VITE_REVERB_APP_KEY }}
+                  VITE_REVERB_HOST: ${{ vars.VITE_REVERB_HOST }}
+                  VITE_REVERB_PORT: ${{ vars.VITE_REVERB_PORT || '443' }}
+                  VITE_REVERB_SCHEME: ${{ vars.VITE_REVERB_SCHEME || 'https' }}
+              run: |
+                  npm ci
+                  npm run build
+
+            - name: Package release
+              # Migrations are compiled into the binary; storage and .env live in the server's shared folder.
+              run: >
+                  tar -czf "$RUNNER_TEMP/release.tgz"
+                  public resources/views deploy
+                  -C target/release QuadTrackRust
+
+            - name: Set up SSH
+              env:
+                  SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+                  KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+                  HOST: ${{ vars.DEPLOY_HOST }}
+                  USER: ${{ vars.DEPLOY_USER }}
+                  PORT: ${{ vars.DEPLOY_PORT || '22' }}
+              run: |
+                  install -m 700 -d ~/.ssh
+                  printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+                  chmod 600 ~/.ssh/deploy_key
+                  printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+                  printf 'Host server\n  HostName %s\n  User %s\n  Port %s\n  IdentityFile ~/.ssh/deploy_key\n' \
+                    "$HOST" "$USER" "$PORT" > ~/.ssh/config
+
+            - name: Upload and activate
+              env:
+                  DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+                  RELEASE: ${{ github.sha }}
+              run: |
+                  dir="$DEPLOY_PATH/releases/$RELEASE"
+                  ssh server "mkdir -p '$dir' && tar -xzf - -C '$dir'" < "$RUNNER_TEMP/release.tgz"
+                  ssh server "bash '$dir/deploy/activate.sh' '$DEPLOY_PATH' '$RELEASE'"

@@ -1,0 +1,15 @@
+# Example systemd unit for /etc/systemd/system/quadtrack-reverb.service. Replace
+# the user and paths. The port comes from REVERB_SERVER_PORT in shared/.env.
+[Unit]
+Description=QuadTrack Reverb websocket server
+After=network.target
+
+[Service]
+User=deploy
+WorkingDirectory=/srv/quadtrack/current
+ExecStart=/srv/quadtrack/current/QuadTrackRust reverb:start
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

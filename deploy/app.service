@@ -1,0 +1,18 @@
+# Example systemd unit for /etc/systemd/system/quadtrack.service. Replace the
+# user and paths. The port comes from SERVER_PORT in shared/.env.
+[Unit]
+Description=QuadTrack
+After=network.target mariadb.service
+
+[Service]
+User=deploy
+# Laravel reads .env and public/, resources/ and storage/ from here.
+WorkingDirectory=/srv/quadtrack/current
+ExecStart=/srv/quadtrack/current/QuadTrackRust
+Restart=always
+RestartSec=3
+# Longer than SERVER_SHUTDOWN_TIMEOUT (20s), so in-flight requests finish first.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

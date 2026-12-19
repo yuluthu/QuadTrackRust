@@ -1,0 +1,12 @@
+pub mod admin;
+pub mod api;
+pub mod club_teams;
+pub mod dashboard;
+pub mod event_games;
+pub mod events;
+pub mod home;
+pub mod new_passwords;
+pub mod password_resets;
+pub mod registrations;
+pub mod sessions;
+pub mod settings;
